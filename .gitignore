@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Next.js
+.next/
+out/
+next-env.d.ts
+
+# Env files
+.env
+.env*.local
+
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+*.tfvars
+!*.tfvars.example
+infra/backend.tf
+
+# Testing / logs
+coverage/
+*.log
+
+# OS / editors
+.DS_Store
+*.swp

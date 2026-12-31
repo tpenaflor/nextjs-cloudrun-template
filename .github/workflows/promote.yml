@@ -1,0 +1,253 @@
+name: Promote to Production (Cloud Run)
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'Commit SHA to promote from Artifact Registry (leave empty to promote the image currently live on staging)'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: promote-cloudrun-production
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    name: Verify Production Ref & Commit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    outputs:
+      target_sha: ${{ steps.verify.outputs.target_sha }}
+
+    steps:
+      - name: Reject non-main refs
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Production promotions are restricted to refs/heads/main (got '${{ github.ref }}'). Merge to main before promoting to production."
+          exit 1
+
+      - name: Verify target commit on main
+        id: verify
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_SHA: ${{ inputs.sha }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          trimmed_sha="${INPUT_SHA#"${INPUT_SHA%%[![:space:]]*}"}"
+          trimmed_sha="${trimmed_sha%"${trimmed_sha##*[![:space:]]}"}"
+
+          if [[ -z "$trimmed_sha" ]]; then
+            echo "target_sha=" >> "$GITHUB_OUTPUT"
+            echo "No explicit sha provided; will resolve the immutable digest currently serving on staging."
+            exit 0
+          fi
+
+          if [[ ! "$trimmed_sha" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+            echo "::error::Input sha must be a 7-40 character hexadecimal git commit SHA (got: '${trimmed_sha}')."
+            exit 1
+          fi
+
+          full_sha=$(gh api "repos/${REPOSITORY}/commits/${trimmed_sha}" --jq '.sha')
+          compare_status=$(gh api "repos/${REPOSITORY}/compare/${full_sha}...main" --jq '.status')
+          if [[ "$compare_status" != "identical" && "$compare_status" != "ahead" ]]; then
+            echo "::error::Commit ${full_sha} is not on main (compare status: '${compare_status}'). Only commits merged to main can be promoted to production."
+            exit 1
+          fi
+
+          passed_ci=$(gh api "repos/${REPOSITORY}/actions/runs?head_sha=${full_sha}&per_page=100" \
+            --jq '[.workflow_runs[] | select((.path == ".github/workflows/release.yml" or .path == ".github/workflows/ci.yml") and .status == "completed" and .conclusion == "success")] | length')
+          if [[ "${passed_ci}" -lt 1 ]]; then
+            echo "::error::Commit ${full_sha} does not have a completed successful Release (.github/workflows/release.yml) or CI (.github/workflows/ci.yml) run."
+            exit 1
+          fi
+
+          echo "target_sha=${full_sha}" >> "$GITHUB_OUTPUT"
+          echo "Verified main commit ${full_sha} passed CI/Release."
+
+  resolve:
+    name: Resolve Existing Image Digest
+    needs: guard
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    outputs:
+      image_ref: ${{ steps.lookup.outputs.image_ref }}
+      prod_tag: ${{ steps.lookup.outputs.prod_tag }}
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Load Shared & Staging Config
+        id: config
+        run: |
+          set -euo pipefail
+          DEPLOY_PROJECT_ID=""
+          DEPLOY_REGION=""
+          DEPLOY_IMAGE=""
+          DEPLOY_WIF_PROVIDER=""
+          DEPLOY_SERVICE_ACCOUNT=""
+          STAGING_SERVICE=""
+
+          while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+            line="${raw_line%$'\r'}"
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            [[ -z "$line" || "$line" == \#* ]] && continue
+            key="${line%%=*}"
+            val="${line#*=}"
+            case "$key" in
+              DEPLOY_PROJECT_ID) DEPLOY_PROJECT_ID="$val" ;;
+              DEPLOY_REGION) DEPLOY_REGION="$val" ;;
+              DEPLOY_IMAGE) DEPLOY_IMAGE="$val" ;;
+              DEPLOY_WIF_PROVIDER) DEPLOY_WIF_PROVIDER="$val" ;;
+              DEPLOY_SERVICE_ACCOUNT) DEPLOY_SERVICE_ACCOUNT="$val" ;;
+            esac
+          done < deploy/common.env
+
+          while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+            line="${raw_line%$'\r'}"
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            [[ -z "$line" || "$line" == \#* ]] && continue
+            key="${line%%=*}"
+            val="${line#*=}"
+            case "$key" in
+              DEPLOY_SERVICE) STAGING_SERVICE="$val" ;;
+            esac
+          done < deploy/staging.env
+
+          for required_var in DEPLOY_PROJECT_ID DEPLOY_REGION DEPLOY_IMAGE DEPLOY_WIF_PROVIDER DEPLOY_SERVICE_ACCOUNT STAGING_SERVICE; do
+            if [[ -z "${!required_var}" ]]; then
+              echo "::error::Missing required config value: ${required_var}"
+              exit 1
+            fi
+          done
+
+          {
+            echo "project_id=${DEPLOY_PROJECT_ID}"
+            echo "region=${DEPLOY_REGION}"
+            echo "image=${DEPLOY_IMAGE}"
+            echo "wif_provider=${DEPLOY_WIF_PROVIDER}"
+            echo "deploy_sa=${DEPLOY_SERVICE_ACCOUNT}"
+            echo "staging_service=${STAGING_SERVICE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
+        with:
+          workload_identity_provider: ${{ steps.config.outputs.wif_provider }}
+          service_account: ${{ steps.config.outputs.deploy_sa }}
+
+      - name: Setup Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2.2.1
+
+      - name: Look Up Immutable Digest
+        id: lookup
+        env:
+          TARGET_SHA: ${{ needs.guard.outputs.target_sha }}
+          DEPLOY_PROJECT_ID: ${{ steps.config.outputs.project_id }}
+          DEPLOY_IMAGE: ${{ steps.config.outputs.image }}
+          DEPLOY_REGION: ${{ steps.config.outputs.region }}
+          STAGING_SERVICE: ${{ steps.config.outputs.staging_service }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [[ -n "$TARGET_SHA" ]]; then
+            IMAGE_REF=$(gcloud artifacts docker images describe "${DEPLOY_IMAGE}:${TARGET_SHA}" \
+              --project="${DEPLOY_PROJECT_ID}" \
+              --format="value(image_summary.fully_qualified_digest)")
+          else
+            LIVE_STAGING_REV=$(gcloud run services describe "${STAGING_SERVICE}" \
+              --project="${DEPLOY_PROJECT_ID}" \
+              --region="${DEPLOY_REGION}" \
+              --format=json | jq -r '[.status.traffic[] | select((.percent // 0) > 0)] | sort_by(-.percent) | .[0].revisionName // empty')
+            if [[ -z "$LIVE_STAGING_REV" ]]; then
+              echo "::error::Could not determine live traffic-serving revision on staging service '${STAGING_SERVICE}'."
+              exit 1
+            fi
+            STAGING_IMAGE=$(gcloud run revisions describe "${LIVE_STAGING_REV}" \
+              --project="${DEPLOY_PROJECT_ID}" \
+              --region="${DEPLOY_REGION}" \
+              --format="value(spec.containers[0].image)")
+            if [[ -z "$STAGING_IMAGE" ]]; then
+              echo "::error::Could not determine currently deployed image from staging revision '${LIVE_STAGING_REV}'."
+              exit 1
+            fi
+            IMAGE_REF=$(gcloud artifacts docker images describe "${STAGING_IMAGE}" \
+              --project="${DEPLOY_PROJECT_ID}" \
+              --format="value(image_summary.fully_qualified_digest)")
+          fi
+
+          if [[ "$IMAGE_REF" != "${DEPLOY_IMAGE}@sha256:"* ]] || [[ ! "$IMAGE_REF" =~ @sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Resolved image reference is not a valid immutable digest in ${DEPLOY_IMAGE} (got: '${IMAGE_REF}')."
+            exit 1
+          fi
+
+          if [[ -z "$TARGET_SHA" ]]; then
+            DIGEST_HEX="${IMAGE_REF##*@sha256:}"
+            ALL_TAGS=$(gcloud artifacts docker tags list "${DEPLOY_IMAGE}" \
+              --project="${DEPLOY_PROJECT_ID}" \
+              --filter="version:${DIGEST_HEX}" \
+              --format="value(tag)" --quiet)
+            CANDIDATE_SHAS=$(printf '%s\n' "$ALL_TAGS" | grep -E '^[0-9a-f]{40}$' || true)
+            if [[ -z "$CANDIDATE_SHAS" ]]; then
+              echo "::error::Live staging digest ${IMAGE_REF} has no 40-char commit SHA tag in Artifact Registry and cannot be verified."
+              exit 1
+            fi
+
+            verified_sha=""
+            while IFS= read -r sha; do
+              [[ -z "$sha" ]] && continue
+              compare_status=$(gh api "repos/${REPOSITORY}/compare/${sha}...main" --jq '.status' 2>/dev/null || echo "unknown")
+              if [[ "$compare_status" != "identical" && "$compare_status" != "ahead" ]]; then
+                continue
+              fi
+              passed_ci=$(gh api "repos/${REPOSITORY}/actions/runs?head_sha=${sha}&per_page=100" \
+                --jq '[.workflow_runs[] | select((.path == ".github/workflows/release.yml" or .path == ".github/workflows/ci.yml") and .status == "completed" and .conclusion == "success")] | length')
+              if [[ "${passed_ci}" -ge 1 ]]; then
+                verified_sha="$sha"
+                break
+              fi
+            done <<< "$CANDIDATE_SHAS"
+
+            if [[ -z "$verified_sha" ]]; then
+              echo "::error::Live staging digest ${IMAGE_REF} is not backed by a main commit with a passing Release/CI run."
+              exit 1
+            fi
+            echo "Verified live staging digest ${IMAGE_REF} from main commit ${verified_sha}."
+          fi
+
+          PROD_TAG="prod-$(date -u +%Y%m%d-%H%M%S)"
+          {
+            echo "image_ref=${IMAGE_REF}"
+            echo "prod_tag=${PROD_TAG}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Promoting existing immutable image ${IMAGE_REF} (tag on success: ${PROD_TAG}, latest)."
+
+  deploy-production:
+    name: Deploy to Production
+    needs: [guard, resolve]
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      id-token: write
+    uses: tpenaflor/platform/.github/workflows/deploy-cloudrun.yml@66b8e4c77ed027e150dc5e71a1a869fd10d84ef1 # v1.0.0
+    with:
+      environment: production
+      env_file: deploy/production.env
+      image: ${{ needs.resolve.outputs.image_ref }}
+      tag_on_success: ${{ needs.resolve.outputs.prod_tag }},latest

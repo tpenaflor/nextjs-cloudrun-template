@@ -1,0 +1,125 @@
+name: Release (CI → Build → Deploy Staging)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: CI (Lint, Test, Typecheck, Build)
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build & Push Image
+    needs: ci
+    if: ${{ github.event.repository.is_template != true }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      image_digest: ${{ steps.build.outputs.digest }}
+      image_ref: ${{ steps.config.outputs.image }}@${{ steps.build.outputs.digest }}
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Load Shared Deploy Config
+        id: config
+        run: |
+          set -euo pipefail
+          DEPLOY_REGION=""
+          DEPLOY_IMAGE=""
+          DEPLOY_WIF_PROVIDER=""
+          DEPLOY_SERVICE_ACCOUNT=""
+          while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+            line="${raw_line%$'\r'}"
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            [[ -z "$line" || "$line" == \#* ]] && continue
+            key="${line%%=*}"
+            val="${line#*=}"
+            case "$key" in
+              DEPLOY_REGION) DEPLOY_REGION="$val" ;;
+              DEPLOY_IMAGE) DEPLOY_IMAGE="$val" ;;
+              DEPLOY_WIF_PROVIDER) DEPLOY_WIF_PROVIDER="$val" ;;
+              DEPLOY_SERVICE_ACCOUNT) DEPLOY_SERVICE_ACCOUNT="$val" ;;
+            esac
+          done < deploy/common.env
+          for required_var in DEPLOY_REGION DEPLOY_IMAGE DEPLOY_WIF_PROVIDER DEPLOY_SERVICE_ACCOUNT; do
+            if [[ -z "${!required_var}" ]]; then
+              echo "::error::Missing required key ${required_var} in deploy/common.env"
+              exit 1
+            fi
+          done
+          {
+            echo "region=${DEPLOY_REGION}"
+            echo "image=${DEPLOY_IMAGE}"
+            echo "wif_provider=${DEPLOY_WIF_PROVIDER}"
+            echo "deploy_sa=${DEPLOY_SERVICE_ACCOUNT}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
+        with:
+          workload_identity_provider: ${{ steps.config.outputs.wif_provider }}
+          service_account: ${{ steps.config.outputs.deploy_sa }}
+
+      - name: Setup Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2.2.1
+
+      - name: Authorize Docker Push
+        env:
+          REGION: ${{ steps.config.outputs.region }}
+        run: gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Build and Push Docker Image
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.config.outputs.image }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+
+      - name: Verify Image Digest
+        env:
+          IMAGE: ${{ steps.config.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::docker/build-push-action did not return a valid sha256 digest (got: '${DIGEST}')"
+            exit 1
+          fi
+          echo "Built and pushed immutable image ${IMAGE}@${DIGEST}"
+
+  deploy-staging:
+    name: Deploy to Staging
+    needs: build
+    if: ${{ github.event.repository.is_template != true }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: tpenaflor/platform/.github/workflows/deploy-cloudrun.yml@66b8e4c77ed027e150dc5e71a1a869fd10d84ef1 # v1.0.0
+    with:
+      environment: staging
+      env_file: deploy/staging.env
+      image: ${{ needs.build.outputs.image_ref }}
+      tag_on_success: staging
