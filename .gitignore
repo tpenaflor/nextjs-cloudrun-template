@@ -27,3 +27,6 @@ coverage/
 # OS / editors
 .DS_Store
 *.swp
+
+# TypeScript incremental build info
+*.tsbuildinfo
