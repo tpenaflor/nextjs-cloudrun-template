@@ -91,6 +91,8 @@ jobs:
         with:
           context: .
           push: true
+          provenance: false
+          sbom: false
           tags: |
             ${{ steps.config.outputs.image }}:${{ github.sha }}
           cache-from: type=gha

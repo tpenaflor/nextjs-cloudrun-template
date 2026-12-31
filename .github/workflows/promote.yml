@@ -202,7 +202,7 @@ jobs:
             ALL_TAGS=$(gcloud artifacts docker tags list "${DEPLOY_IMAGE}" \
               --project="${DEPLOY_PROJECT_ID}" \
               --filter="version:${DIGEST_HEX}" \
-              --format="value(tag)" --quiet)
+              --format="value(tag.basename())" --quiet)
             CANDIDATE_SHAS=$(printf '%s\n' "$ALL_TAGS" | grep -E '^[0-9a-f]{40}$' || true)
             if [[ -z "$CANDIDATE_SHAS" ]]; then
               echo "::error::Live staging digest ${IMAGE_REF} has no 40-char commit SHA tag in Artifact Registry and cannot be verified."
